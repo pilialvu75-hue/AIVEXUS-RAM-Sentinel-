@@ -44,6 +44,21 @@ jobs:
       - name: Build Debug APK
         run: gradle --no-daemon testDebugUnitTest assembleDebug assemblePilot
 
+      - name: Verify the two packages never overwrite one another
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          debug="app/build/outputs/apk/debug/app-debug.apk"
+          pilot="app/build/outputs/apk/pilot/app-pilot.apk"
+          "$tools/apksigner" verify --print-certs "$debug"
+          "$tools/apksigner" verify --print-certs "$pilot"
+          "$tools/aapt" dump badging "$debug" > "$RUNNER_TEMP/sentinel-debug.txt"
+          "$tools/aapt" dump badging "$pilot" > "$RUNNER_TEMP/sentinel-pilot.txt"
+          grep -F "package: name='com.aivexus.ramsentinel'" "$RUNNER_TEMP/sentinel-debug.txt"
+          grep -F "package: name='com.aivexus.ramsentinel.pilot'" "$RUNNER_TEMP/sentinel-pilot.txt"
+          grep -F "application-label:'RAM Sentinel Collaudo'" "$RUNNER_TEMP/sentinel-pilot.txt"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
