@@ -1,6 +1,9 @@
 package com.aivexus.ramsentinel
 
 import android.app.ActivityManager
+import android.app.AppOpsManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.app.ApplicationExitInfo
 import android.content.ComponentCallbacks2
 import android.content.Context
@@ -12,6 +15,8 @@ import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
@@ -31,6 +36,12 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
     private lateinit var summaryView: TextView
     private lateinit var historyView: TextView
+    private lateinit var appContextView: TextView
+    private lateinit var appContextButton: Button
+    private var showAppContext = false
+    // Read/written only by the single background worker.
+    private var lastAppQueryAt = -30_000L
+    private var cachedAppContext = ""
     private lateinit var statusView: TextView
     private var recentHistoryForReport = ""
     private lateinit var logView: TextView
@@ -158,11 +169,33 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             typeface = Typeface.DEFAULT_BOLD
             setPadding(16, 20, 16, 20)
             text = "Lettura della RAM…"
-            accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         historyView = TextView(this).apply {
             textSize = 14f
             setPadding(0, 20, 0, 12)
+        }
+        appContextView = TextView(this).apply {
+            textSize = 14f
+            visibility = android.view.View.GONE
+        }
+        appContextButton = Button(this).apply {
+            text = "Mostra app aperte di recente (solo qui)"
+            setOnClickListener {
+                showAppContext = !showAppContext
+                appContextButton.text = if (showAppContext) "Nascondi attività app"
+                    else "Mostra app aperte di recente (solo qui)"
+                appContextView.visibility = if (showAppContext) android.view.View.VISIBLE
+                    else android.view.View.GONE
+                appContextView.text = if (showAppContext) "Lettura attività recente…" else ""
+                if (showAppContext && !hasUsageAccess()) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        appContextView.text = "Impostazione Accesso ai dati di utilizzo non disponibile."
+                    }
+                }
+                requestSample()
+            }
         }
         statusView = TextView(this).apply {
             textSize = 13f
@@ -181,6 +214,8 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         container.addView(stopSvcBtn)
         container.addView(exportBtn)
         container.addView(historyView)
+        container.addView(appContextButton)
+        container.addView(appContextView)
         container.addView(statusView)
         container.addView(logView)
         root.addView(container)
@@ -229,6 +264,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     private fun requestSample() {
         if (sampling || !resumed || isDestroyed) return
         sampling = true
+        val showContextForThisSample = showAppContext
         worker.execute {
             val snapshot = try { captureDiagnostics() } catch (_: RuntimeException) { null }
             val stored = RamHistory.read(this)
@@ -242,6 +278,9 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                 val avail = fields[2].toLongOrNull() ?: return@mapNotNull null
                 "${dateFmt.format(Date(at))} · ${state.label} · $avail MB liberi"
             }
+            val appContext = if (showContextForThisSample) {
+                readRecentForegroundContext(stored.lastOrNull()?.substringBefore('\t')?.toLongOrNull())
+            } else null
             handler.post {
                 sampling = false
                 if (resumed && !isDestroyed) {
@@ -261,10 +300,73 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                     val display = if (history.isEmpty()) "Avvia il monitoraggio per registrare i valori."
                         else history.takeLast(5).asReversed().joinToString("\n")
                     historyView.text = "$header\n$display"
+                    if (showAppContext && appContext != null) appContextView.text = appContext
                     recentHistoryForReport = "$header\n${history.joinToString("\n")}"
                 }
             }
         }
+    }
+
+    private fun hasUsageAccess(): Boolean {
+        val manager = getSystemService(AppOpsManager::class.java) ?: return false
+        return try {
+            manager.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName) ==
+                AppOpsManager.MODE_ALLOWED
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    /** Context only, never included in the exported text or persisted by Sentinel. */
+    private fun readRecentForegroundContext(lastSavedSampleEpoch: Long?): String {
+        if (!hasUsageAccess()) {
+            cachedAppContext = ""
+            lastAppQueryAt = -30_000L
+            return "Facoltativo: autorizza Accesso ai dati di utilizzo. I nomi restano sul telefono."
+        }
+        val tick = SystemClock.elapsedRealtime()
+        if (tick - lastAppQueryAt < 30_000L) return cachedAppContext
+        lastAppQueryAt = tick
+        val end = System.currentTimeMillis()
+        val manager = getSystemService(UsageStatsManager::class.java)
+        val rows = try {
+            manager?.queryEvents(end - 5 * 60_000, end)
+        } catch (_: RuntimeException) {
+            null
+        }
+        val labels = mutableListOf<String>()
+        if (rows != null) {
+            val row = UsageEvents.Event()
+            val recent = ArrayDeque<Pair<Long, String>>(3)
+            var seen = 0
+            while (rows.hasNextEvent() && seen++ < 4096 && rows.getNextEvent(row)) {
+                if (row.eventType != UsageEvents.Event.ACTIVITY_RESUMED) continue
+                val id = row.packageName ?: continue
+                if (id == packageName || recent.lastOrNull()?.second == id) continue
+                if (recent.size >= 3) recent.removeFirst()
+                recent.addLast(row.timeStamp to id)
+            }
+            if (!rows.hasNextEvent()) {
+                val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+                recent.reversed().forEach { (at, id) ->
+                    val label = try {
+                        packageManager.getApplicationLabel(packageManager.getApplicationInfo(id, 0)).toString()
+                            .filterNot(Char::isISOControl).take(80).ifBlank { id }
+                    } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                        id
+                    }
+                    val nearSample = lastSavedSampleEpoch?.let { sample ->
+                        sample >= at && sample - at <= 30_000
+                    } == true
+                    labels.add("${fmt.format(Date(at))} · $label" +
+                        if (nearSample) " (vicina all’ultimo campione)" else "")
+                }
+            }
+        }
+        cachedAppContext = if (labels.isEmpty()) "Nessun passaggio in primo piano disponibile negli ultimi 5 minuti."
+            else "Passaggi in primo piano · solo sul telefono\n" + labels.joinToString("\n") +
+                "\nNon indica la RAM usata dalle singole app."
+        return cachedAppContext
     }
 
     override fun onTrimMemory(level: Int) {
