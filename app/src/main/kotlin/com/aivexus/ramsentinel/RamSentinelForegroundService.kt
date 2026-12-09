@@ -25,7 +25,10 @@ class RamSentinelForegroundService : Service() {
     @Volatile private var running = false
     private var session = 0L
     private var lastState: MemoryPressure? = null
-    private var lastWrite = 0L
+    private val writeCadence = RamHistoryWriteCadence()
+    private val notificationCadence = RamNotificationCadence()
+    private var notifiedState: MemoryPressure? = null
+    private var notifiedContent: String? = null
     private val samples = ArrayDeque<String>(120)
     private val channelId = "aivexus_ram_sentinel_channel"
     private val notifId = 4021
@@ -47,13 +50,22 @@ class RamSentinelForegroundService : Service() {
             if (samples.size >= 120) samples.removeFirst()
             samples.addLast("${System.currentTimeMillis()}\t${state.name}\t$avail\t$threshold")
             val now = SystemClock.elapsedRealtime()
-            if (lastState != state || now - lastWrite >= 30_000L) {
-                if (RamHistory.write(this@RamSentinelForegroundService, session, samples)) lastWrite = now
+            if (writeCadence.shouldWrite(now, stateChanged = lastState != state)) {
+                val wrote = RamHistory.write(this@RamSentinelForegroundService, session, samples)
+                writeCadence.recordAttempt(now, wrote)
             }
             lastState = state
             if (running) {
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(notifId, buildNotification("${state.label} · RAM libera $avail MB · Margine AI $budget MB", state))
+                val content = "${state.label} · RAM libera $avail MB · Margine AI $budget MB"
+                if (notificationCadence.shouldNotify(now,
+                        stateChanged = notifiedState != state,
+                        contentChanged = notifiedContent != content)) {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(notifId, buildNotification(content, state))
+                    notificationCadence.recordNotification(now)
+                    notifiedState = state
+                    notifiedContent = content
+                }
                 handler.postDelayed(this, state.intervalMs)
             }
         }
