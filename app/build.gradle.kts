@@ -3,6 +3,13 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val releaseStore = providers.environmentVariable("SENTINEL_KEYSTORE").orNull
+val releaseStorePassword = providers.environmentVariable("SENTINEL_KEYSTORE_PASSWORD").orNull
+val releaseAlias = providers.environmentVariable("SENTINEL_KEY_ALIAS").orNull
+val releaseKeyPassword = providers.environmentVariable("SENTINEL_KEY_PASSWORD").orNull
+val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword)
+    .all { !it.isNullOrBlank() }
+
 android {
     namespace = "com.aivexus.ramsentinel"
     compileSdk = 34
@@ -15,6 +22,15 @@ android {
         versionName = "1.0.0"
     }
 
+    if (releaseSigningReady) {
+        signingConfigs.create("stableRelease") {
+            storeFile = file(requireNotNull(releaseStore))
+            storePassword = releaseStorePassword
+            keyAlias = releaseAlias
+            keyPassword = releaseKeyPassword
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -22,7 +38,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            if (releaseSigningReady) signingConfig = signingConfigs.getByName("stableRelease")
         }
         debug {
             isMinifyEnabled = false
@@ -44,4 +60,12 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+}
+
+
+// Never silently ship a debug-signed or unsigned release. Debug CI needs no secrets.
+tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+    doFirst {
+        check(releaseSigningReady) { "Stable Sentinel release signing is not configured." }
+    }
 }
