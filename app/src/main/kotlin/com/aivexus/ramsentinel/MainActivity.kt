@@ -15,6 +15,7 @@ import android.os.Debug
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.net.Uri
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.ViewGroup
@@ -56,11 +57,16 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
     private val saveReport = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri ->
+    ) { uri -> writeExport(uri) }
+    private val saveFilteredReport = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri -> writeExport(uri) }
+
+    private fun writeExport(uri: Uri?) {
         if (uri == null) {
             exportPending = false
             reportForExport = null
-            return@registerForActivityResult
+            return
         }
         // Capture the current report on the main thread. The selected storage
         // provider may do blocking I/O, so only write on the worker.
@@ -197,6 +203,10 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                 requestSample()
             }
         }
+        val filteredExportBtn = Button(this).apply {
+            text = "Salva report filtrato per Diagnostics"
+            setOnClickListener { prepareFilteredExport() }
+        }
         statusView = TextView(this).apply {
             textSize = 13f
             typeface = Typeface.MONOSPACE
@@ -213,6 +223,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         container.addView(startSvcBtn)
         container.addView(stopSvcBtn)
         container.addView(exportBtn)
+        container.addView(filteredExportBtn)
         container.addView(historyView)
         container.addView(appContextButton)
         container.addView(appContextView)
@@ -254,6 +265,46 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
     private fun reportText() =
         "AIVEXUS RAM Sentinel • ${Date()}\n\n" + statusView.text + "\n\n" + logView.text + "\n\n" + recentHistoryForReport
+
+    private fun prepareFilteredExport() {
+        if (exportPending) return
+        exportPending = true
+        worker.execute {
+            val result = try {
+                val manager = getSystemService(ActivityManager::class.java)
+                val exits = manager?.getHistoricalProcessExitReasons(packageName, 0, 5).orEmpty().mapNotNull { item ->
+                    val reason = when (item.reason) {
+                        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+                        ApplicationExitInfo.REASON_CRASH -> "JAVA_CRASH"
+                        ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE_CRASH"
+                        ApplicationExitInfo.REASON_ANR -> "ANR"
+                        else -> return@mapNotNull null
+                    }
+                    DiagnosticPreview.Exit(item.timestamp, reason)
+                }
+                val version = packageManager.getPackageInfo(packageName, 0).longVersionCode
+                DiagnosticPreview.encode(version, RamHistory.read(this), exits)
+            } catch (_: Exception) {
+                null
+            }
+            handler.post {
+                if (isDestroyed) return@post
+                if (result == null || !resumed) {
+                    exportPending = false
+                    if (resumed) Toast.makeText(this, "Report filtrato non disponibile.", Toast.LENGTH_SHORT).show()
+                    return@post
+                }
+                reportForExport = result
+                try {
+                    saveFilteredReport.launch("RAM-Sentinel-Diagnostics.json")
+                } catch (_: android.content.ActivityNotFoundException) {
+                    reportForExport = null
+                    exportPending = false
+                    Toast.makeText(this, "Nessun gestore di file disponibile.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
