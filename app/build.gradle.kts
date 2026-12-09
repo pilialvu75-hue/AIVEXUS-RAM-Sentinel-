@@ -47,6 +47,7 @@ android {
         create("pilot") {
             initWith(getByName("debug"))
             applicationIdSuffix = ".pilot"
+            signingConfig = signingConfigs.getByName("debug")
             manifestPlaceholders["sentinelLabel"] = "RAM Sentinel Collaudo"
         }
     }
