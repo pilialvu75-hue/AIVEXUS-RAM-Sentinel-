@@ -18,6 +18,7 @@ android {
         applicationId = "com.aivexus.ramsentinel"
         minSdk = 30
         targetSdk = 34
+        manifestPlaceholders["sentinelLabel"] = "AIVEXUS RAM Sentinel"
         versionCode = 1
         versionName = "1.0.0"
     }
@@ -42,6 +43,11 @@ android {
         }
         debug {
             isMinifyEnabled = false
+        }
+        create("pilot") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".pilot"
+            manifestPlaceholders["sentinelLabel"] = "RAM Sentinel Collaudo"
         }
     }
 
