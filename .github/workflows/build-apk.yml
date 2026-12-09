@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -58,6 +59,35 @@ jobs:
           grep -F "package: name='com.aivexus.ramsentinel'" "$RUNNER_TEMP/sentinel-debug.txt"
           grep -F "package: name='com.aivexus.ramsentinel.pilot'" "$RUNNER_TEMP/sentinel-pilot.txt"
           grep -F "application-label:'RAM Sentinel Collaudo'" "$RUNNER_TEMP/sentinel-pilot.txt"
+
+      - name: Retrieve the previously shared debug APK for signature comparison
+        id: old-apk
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46908517597
+          name: aivexus-ram-sentinel-debug-apk
+          path: ${{ runner.temp }}/sentinel-old
+
+      - name: Compare old and current test signing certificates
+        if: steps.old-apk.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          fingerprint() {
+            "$signer" verify --print-certs "$1" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'
+          }
+          old="$(fingerprint "$RUNNER_TEMP/sentinel-old/app-debug.apk")"
+          new="$(fingerprint app/build/outputs/apk/debug/app-debug.apk)"
+          if [[ -z "$old" || -z "$new" ]]; then
+            echo "DEBUG_UPDATE_SIGNER_UNVERIFIED"
+          elif [[ "$old" != "$new" ]]; then
+            echo "DEBUG_UPDATE_SIGNER_MISMATCH"
+          else
+            echo "DEBUG_UPDATE_SIGNER_MATCH"
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
