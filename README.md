@@ -45,3 +45,11 @@ Per il debug USB occorre attivare Opzioni sviluppatore e autorizzare il proprio 
 ## Verifiche
 
 Parser Kotlin, XML e YAML eseguiti durante la preparazione ZIP. Build reale demandata alla CI; nessun test su dispositivo ancora. Correzioni: namespace XML ufficiale; sequenze Kotlin non valide sostituite con |; costanti TRIM_MEMORY_* qualificate con ComponentCallbacks2; installazione SDK e Gradle esplicite nel workflow, permessi CI minimi e upload fallisce se l'APK è assente. Versioni, package, soglie, logica diagnostica e frequenze originali mantenute.
+
+### Esportazione privata
+
+**Esporta Report Diagnostico** apre il gestore file Android: scegli la cartella
+(ad esempio Download). Il report .txt ha data e ora nel nome, e la conferma
+appare dopo la scrittura. Il report non viene caricato su Diagnostics o inviato
+ad altri servizi da questa versione. Le misure mancanti sono indicate come n/d;
+la cronologia riguarda solo RAM Sentinel.

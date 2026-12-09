@@ -38,7 +38,11 @@ class RamSentinelForegroundService : Service() {
 
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(notifId, buildNotification("[$stateLabel] Disp: ${availMb}MB | Budget GGUF: ~${safeBudgetMb}MB"))
-            handler.postDelayed(this, 3000L)
+            handler.postDelayed(this, when (stateLabel) {
+                "CRITICO" -> 3000L
+                "ATTENZIONE" -> 5000L
+                else -> 10000L
+            })
         }
     }
 

@@ -17,12 +17,15 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
@@ -30,17 +33,59 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     private lateinit var logView: TextView
     private val handler = Handler(Looper.getMainLooper())
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-    private val eventLog = mutableListOf<String>()
+    private val eventLog = ArrayDeque<String>(80)
+    private val worker = Executors.newSingleThreadExecutor()
+    private var sampling = false
+    private var resumed = false
+    private var exportPending = false
+    private var reportForExport: String? = null
+
+    private val saveReport = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri == null) {
+            exportPending = false
+            reportForExport = null
+            return@registerForActivityResult
+        }
+        // Capture the current report on the main thread. The selected storage
+        // provider may do blocking I/O, so only write on the worker.
+        val report = reportForExport ?: reportText()
+        reportForExport = null
+        worker.execute {
+            val written = try {
+                contentResolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use {
+                    it.write(report)
+                } != null
+            } catch (_: Exception) {
+                false
+            }
+            handler.post {
+                if (isDestroyed) return@post
+                exportPending = false
+                val message = if (written) {
+                    "Report salvato nella posizione scelta."
+                } else {
+                    "Salvataggio non riuscito. Scegli un’altra cartella."
+                }
+                recordEvent(message)
+                refreshLog()
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     private val ticker = object : Runnable {
         override fun run() {
-            updateDiagnostics()
-            handler.postDelayed(this, 2000L)
+            requestSample()
+            if (resumed) handler.postDelayed(this, 5000L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        reportForExport = savedInstanceState?.getString("pending-report")
+        exportPending = reportForExport != null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
@@ -61,8 +106,15 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             text = "Avvia Monitoraggio Foreground"
             setOnClickListener {
                 val intent = Intent(this@MainActivity, RamSentinelForegroundService::class.java)
-                ContextCompat.startForegroundService(this@MainActivity, intent)
-                recordEvent("Servizio Foreground avviato.")
+                try {
+                    ContextCompat.startForegroundService(this@MainActivity, intent)
+                    recordEvent("Richiesta di avvio del monitoraggio inviata.")
+                } catch (_: SecurityException) {
+                    recordEvent("Android ha negato l’avvio del monitoraggio.")
+                } catch (_: IllegalStateException) {
+                    recordEvent("Impossibile avviare il monitoraggio: riprova con l’app aperta.")
+                }
+                refreshLog()
             }
         }
 
@@ -71,12 +123,31 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             setOnClickListener {
                 stopService(Intent(this@MainActivity, RamSentinelForegroundService::class.java))
                 recordEvent("Servizio Foreground fermato.")
+                refreshLog()
             }
         }
 
         val exportBtn = Button(this).apply {
             text = "Esporta Report Diagnostico (.txt)"
-            setOnClickListener { exportReport() }
+            setOnClickListener {
+                if (exportPending) return@setOnClickListener
+                if (statusView.text.isBlank()) {
+                    Toast.makeText(this@MainActivity,
+                        "Attendi il primo campione RAM.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                try {
+                    exportPending = true
+                    reportForExport = reportText()
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
+                    saveReport.launch("RAM-Sentinel-$stamp.txt")
+                } catch (_: android.content.ActivityNotFoundException) {
+                    exportPending = false
+                    reportForExport = null
+                    Toast.makeText(this@MainActivity,
+                        "Nessun gestore di file disponibile.", Toast.LENGTH_LONG).show()
+                }
+            }
         }
 
         statusView = TextView(this).apply {
@@ -100,18 +171,59 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         setContentView(root)
 
         recordEvent("Avvio AIVEXUS RAM Sentinel")
-        inspectPreviousDeaths()
-        updateDiagnostics()
+        refreshLog()
+        worker.execute {
+            val exits = readPreviousDeaths()
+            handler.post {
+                if (!isDestroyed) {
+                    exits.forEach(::recordEvent)
+                    refreshLog()
+                }
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        handler.removeCallbacks(ticker)
         handler.post(ticker)
     }
 
     override fun onPause() {
-        super.onPause()
+        resumed = false
         handler.removeCallbacks(ticker)
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        reportForExport?.let { outState.putString("pending-report", it) }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun reportText() =
+        "AIVEXUS RAM Sentinel • ${Date()}\n\n" + statusView.text + "\n\n" + logView.text
+
+    override fun onDestroy() {
+        handler.removeCallbacks(ticker)
+        worker.shutdown()
+        super.onDestroy()
+    }
+
+    private fun requestSample() {
+        if (sampling || !resumed || isDestroyed) return
+        sampling = true
+        worker.execute {
+            val snapshot = try {
+                captureDiagnostics()
+            } catch (_: RuntimeException) {
+                "Campione RAM non disponibile. Riprovo automaticamente."
+            }
+            handler.post {
+                sampling = false
+                if (resumed && !isDestroyed) statusView.text = snapshot
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -126,21 +238,21 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             else -> "LEVEL_$level"
         }
         recordEvent("TRIM_MEMORY -> $label")
+        if (::logView.isInitialized) refreshLog()
     }
 
-    private fun inspectPreviousDeaths() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            recordEvent("ApplicationExitInfo richiede Android 11+ (API 30+).")
-            return
-        }
+    private fun readPreviousDeaths(): List<String> {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val reasons = am.getHistoricalProcessExitReasons(packageName, 0, 5)
+        val reasons = try {
+            am.getHistoricalProcessExitReasons(packageName, 0, 5)
+        } catch (_: RuntimeException) {
+            return listOf("Cronologia terminazioni non disponibile.")
+        }
         if (reasons.isEmpty()) {
-            recordEvent("Nessuna terminazione precedente registrata per questo pacchetto.")
-            return
+            return listOf("Nessuna terminazione precedente registrata per RAM Sentinel.")
         }
         val dateFmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault())
-        for (info in reasons) {
+        return reasons.map { info ->
             val whenStr = dateFmt.format(Date(info.timestamp))
             val reasonStr = when (info.reason) {
                 ApplicationExitInfo.REASON_LOW_MEMORY -> "REASON_LOW_MEMORY (Kill per RAM esaurita / LMKD)"
@@ -150,13 +262,12 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                 ApplicationExitInfo.REASON_USER_REQUESTED -> "REASON_USER_REQUESTED"
                 else -> "REASON_${info.reason}"
             }
-            val pssMb = info.pss / 1024
-            val rssMb = info.rss / 1024
-            recordEvent("Exit [$whenStr]: $reasonStr | PSS=${pssMb}MB RSS=${rssMb}MB | ${info.description ?: "-"}")
+            fun memory(kb: Long) = if (kb > 0) "${kb / 1024} MB" else "n/d"
+            "Exit [$whenStr]: $reasonStr | PSS=${memory(info.pss)} RSS=${memory(info.rss)}"
         }
     }
 
-    private fun updateDiagnostics() {
+    private fun captureDiagnostics(): String {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
@@ -168,9 +279,12 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         val usedPct = if (totalMb > 0) (usedMb * 100) / totalMb else 0L
         val safeBudgetMb = (availMb - thresholdMb - 450).coerceAtLeast(0L)
 
-        val pidInfo = am.getProcessMemoryInfo(intArrayOf(Process.myPid()))[0]
-        val totalPssMb = pidInfo.totalPss / 1024
-        val nativePssMb = pidInfo.nativePss / 1024
+        val pidInfo = try {
+            am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull()
+        } catch (_: RuntimeException) {
+            null
+        }
+        fun displayPss(kb: Int?) = if (kb != null && kb > 0) "${kb / 1024} MB" else "n/d"
         val nativeHeapMb = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
 
         val memProc = readProcMemInfo()
@@ -186,16 +300,15 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         sb.appendLine("MemAvailable  : ${memProc.memAvailableMb} MB")
         sb.appendLine()
         sb.appendLine("=== PROCESSO CORRENTE & BUDGET ===")
-        sb.appendLine("Totale PSS    : ${totalPssMb} MB")
-        sb.appendLine("Native PSS    : ${nativePssMb} MB")
+        sb.appendLine("Totale PSS    : ${displayPss(pidInfo?.totalPss)}")
+        sb.appendLine("Native PSS    : ${displayPss(pidInfo?.nativePss)}")
         sb.appendLine("Native Heap   : ${nativeHeapMb} MB")
         sb.appendLine("Budget GGUF+KV: ~${safeBudgetMb} MB stimati")
         sb.appendLine()
         sb.appendLine("=== DIAGNOSI E CONSIGLI ===")
         sb.appendLine(advice)
 
-        statusView.text = sb.toString()
-        logView.text = "=== EVENTI ===\n" + eventLog.takeLast(20).joinToString("\n")
+        return sb.toString()
     }
 
     private data class ProcMem(
@@ -212,11 +325,11 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             File("/proc/meminfo").forEachLine { line ->
                 when {
                     line.startsWith("MemAvailable:") ->
-                        memAvailKb = line.replace(Regex("[^0-9]"), "").toLongOrNull() ?: 0L
+                        memAvailKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
                     line.startsWith("SwapTotal:") ->
-                        swapTotalKb = line.replace(Regex("[^0-9]"), "").toLongOrNull() ?: 0L
+                        swapTotalKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
                     line.startsWith("SwapFree:") ->
-                        swapFreeKb = line.replace(Regex("[^0-9]"), "").toLongOrNull() ?: 0L
+                        swapFreeKb = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull() ?: 0L
                 }
             }
         } catch (_: Exception) {
@@ -248,19 +361,16 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         if (swapTotalMb > 4096) {
             tips.add("- Swap/zRAM alta (${swapTotalMb} MB): su carichi LLM può aumentare la latenza per swapping.")
         }
-        tips.add("- Per vedere tutte le app fermate da Android (senza root): adb shell dumpsys activity exit-info")
+        tips.add("- La cronologia mostrata riguarda solo RAM Sentinel.")
         return tips.joinToString("\n")
     }
 
     private fun recordEvent(msg: String) {
-        eventLog.add("[${timeFmt.format(Date())}]$msg")
+        if (eventLog.size >= 80) eventLog.removeFirst()
+        eventLog.addLast("[${timeFmt.format(Date())}] $msg")
     }
 
-    private fun exportReport() {
-        val dir = getExternalFilesDir(null) ?: filesDir
-        val outFile = File(dir, "ram_sentinel_report.txt")
-        outFile.writeText(statusView.text.toString() + "\n\n" + logView.text.toString())
-        recordEvent("Report salvato: ${outFile.absolutePath}")
-        updateDiagnostics()
+    private fun refreshLog() {
+        logView.text = "=== EVENTI ===\n" + eventLog.takeLast(20).joinToString("\n")
     }
 }
