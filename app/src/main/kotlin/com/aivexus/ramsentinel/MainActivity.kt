@@ -40,11 +40,17 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     private lateinit var appContextView: TextView
     private lateinit var appContextButton: Button
     private var showAppContext = false
+    private var showTechnicalDetails = false
+    private lateinit var technicalButton: Button
+    // Technical probes are off by default and limited to one read per 30 s.
+    private var lastTechnicalReadAt = -30_000L
+    private var cachedTechnicalDetails = ""
     // Read/written only by the single background worker.
     private var lastAppQueryAt = -30_000L
     private var cachedAppContext = ""
     private lateinit var statusView: TextView
     private var recentHistoryForReport = ""
+    private var lastReportSnapshot = ""
     private lateinit var logView: TextView
     private val handler = Handler(Looper.getMainLooper())
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -151,7 +157,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             text = "Salva report (.txt)"
             setOnClickListener {
                 if (exportPending) return@setOnClickListener
-                if (statusView.text.isBlank()) {
+                if (lastReportSnapshot.isBlank()) {
                     Toast.makeText(this@MainActivity,
                         "Attendi il primo campione RAM.", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
@@ -207,6 +213,15 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             text = "Salva report filtrato per Diagnostics"
             setOnClickListener { prepareFilteredExport() }
         }
+        technicalButton = Button(this).apply {
+            text = "Mostra dettagli tecnici"
+            setOnClickListener {
+                showTechnicalDetails = !showTechnicalDetails
+                technicalButton.text = if (showTechnicalDetails) "Nascondi dettagli tecnici" else "Mostra dettagli tecnici"
+                if (!showTechnicalDetails) statusView.text = ""
+                requestSample()
+            }
+        }
         statusView = TextView(this).apply {
             textSize = 13f
             typeface = Typeface.MONOSPACE
@@ -227,6 +242,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         container.addView(historyView)
         container.addView(appContextButton)
         container.addView(appContextView)
+        container.addView(technicalButton)
         container.addView(statusView)
         container.addView(logView)
         root.addView(container)
@@ -264,7 +280,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     }
 
     private fun reportText() =
-        "AIVEXUS RAM Sentinel • ${Date()}\n\n" + statusView.text + "\n\n" + logView.text + "\n\n" + recentHistoryForReport
+        "AIVEXUS RAM Sentinel • ${Date()}\n\n" + lastReportSnapshot + "\n\n" + logView.text + "\n\n" + recentHistoryForReport
 
     private fun prepareFilteredExport() {
         if (exportPending) return
@@ -316,8 +332,9 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         if (sampling || !resumed || isDestroyed) return
         sampling = true
         val showContextForThisSample = showAppContext
+        val showDetailsForThisSample = showTechnicalDetails
         worker.execute {
-            val snapshot = try { captureDiagnostics() } catch (_: RuntimeException) { null }
+            val snapshot = try { captureDiagnostics(showDetailsForThisSample) } catch (_: RuntimeException) { null }
             val stored = RamHistory.read(this)
             val dateFmt = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault())
             val history = stored.mapNotNull { line ->
@@ -339,13 +356,16 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                         summaryView.text = "Lettura RAM non disponibile"
                         summaryView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
                         summaryView.setTextColor(statusView.currentTextColor)
-                        statusView.text = "Riprovo automaticamente."
+                        lastReportSnapshot = ""
+                        statusView.text = "In attesa di un campione recente."
                     } else {
                         val headline = "${snapshot.pressure.label}\n${snapshot.availableMb} MB liberi"
                         if (summaryView.text.toString() != headline) summaryView.text = headline
                         summaryView.setBackgroundColor(snapshot.pressure.accent)
                         summaryView.setTextColor(android.graphics.Color.WHITE)
-                        statusView.text = snapshot.details
+                        lastReportSnapshot = snapshot.details
+                        statusView.text = if (showTechnicalDetails) snapshot.details
+                            else "Margine stimato per l’IA: ${snapshot.budgetMb} MB"
                     }
                     val header = "Cronologia salvata dal monitoraggio"
                     val display = if (history.isEmpty()) "Avvia il monitoraggio per registrare i valori."
@@ -461,51 +481,59 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         }
     }
 
-    private data class Snapshot(val availableMb: Long, val pressure: MemoryPressure, val details: String)
 
-    private fun captureDiagnostics(): Snapshot {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        val memInfo = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(memInfo)
+    private data class Snapshot(
+        val availableMb: Long,
+        val budgetMb: Long,
+        val pressure: MemoryPressure,
+        val details: String,
+    )
 
-        val totalMb = memInfo.totalMem / (1024 * 1024)
-        val availMb = memInfo.availMem / (1024 * 1024)
-        val thresholdMb = memInfo.threshold / (1024 * 1024)
-        val usedMb = totalMb - availMb
-        val usedPct = if (totalMb > 0) (usedMb * 100) / totalMb else 0L
+    private fun captureDiagnostics(includeTechnicalDetails: Boolean): Snapshot? {
+        val reading = RamReadingSource.forDashboard(this) ?: return null
+        val availMb = reading.availableMb
+        val thresholdMb = reading.thresholdMb
+        val usedMb = (reading.totalMb - availMb).coerceAtLeast(0L)
+        val usedPct = if (reading.totalMb > 0) usedMb * 100 / reading.totalMb else 0L
         val safeBudgetMb = (availMb - thresholdMb - 450).coerceAtLeast(0L)
+        val pressure = MemoryPressure.from(availMb, thresholdMb, reading.lowMemory)
+        val sb = StringBuilder()
+        sb.appendLine("=== RAM SISTEMA ===")
+        sb.appendLine("Totale fisica : ${reading.totalMb} MB")
+        sb.appendLine("In uso        : $usedMb MB ($usedPct%)")
+        sb.appendLine("Disponibile   : $availMb MB")
+        sb.appendLine("Soglia Android: $thresholdMb MB")
+        sb.appendLine("Margine AI stimato: $safeBudgetMb MB")
+        sb.appendLine(buildFactBasedAdvice(availMb, thresholdMb, pressure))
+        if (includeTechnicalDetails) {
+            sb.appendLine()
+            sb.appendLine(readTechnicalDetails())
+        }
+        return Snapshot(availMb, safeBudgetMb, pressure, sb.toString())
+    }
 
+    private fun readTechnicalDetails(): String {
+        val tick = SystemClock.elapsedRealtime()
+        if (tick - lastTechnicalReadAt < 30_000L) return cachedTechnicalDetails
+        lastTechnicalReadAt = tick
+        val am = getSystemService(ActivityManager::class.java)
         val pidInfo = try {
-            am.getProcessMemoryInfo(intArrayOf(Process.myPid())).firstOrNull()
+            am?.getProcessMemoryInfo(intArrayOf(Process.myPid()))?.firstOrNull()
         } catch (_: RuntimeException) {
             null
         }
         fun displayPss(kb: Int?) = if (kb != null && kb > 0) "${kb / 1024} MB" else "n/d"
-        val nativeHeapMb = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
-
-        val memProc = readProcMemInfo()
-        val pressure = MemoryPressure.from(availMb, thresholdMb, memInfo.lowMemory)
-        val advice = buildFactBasedAdvice(availMb, thresholdMb, pressure)
-
-        val sb = StringBuilder()
-        sb.appendLine("=== RAM SISTEMA ===")
-        sb.appendLine("Totale fisica : ${totalMb} MB")
-        sb.appendLine("In uso        : ${usedMb} MB (${usedPct}%)")
-        sb.appendLine("Disponibile   : ${availMb} MB")
-        sb.appendLine("Soglia LMK    : ${thresholdMb} MB (lowMemory=${memInfo.lowMemory})")
-        sb.appendLine("zRAM / Swap   : ${memProc.swapUsedMb} MB usati / ${memProc.swapTotalMb} MB totali")
-        sb.appendLine("MemAvailable  : ${memProc.memAvailableMb} MB")
-        sb.appendLine()
-        sb.appendLine("=== RAM SENTINEL & MARGINE PER L’IA ===")
-        sb.appendLine("Totale PSS    : ${displayPss(pidInfo?.totalPss)}")
-        sb.appendLine("Native PSS    : ${displayPss(pidInfo?.nativePss)}")
-        sb.appendLine("Native Heap   : ${nativeHeapMb} MB")
-        sb.appendLine("Budget GGUF+KV: ~${safeBudgetMb} MB stimati")
-        sb.appendLine()
-        sb.appendLine("=== DIAGNOSI E CONSIGLI ===")
-        sb.appendLine(advice)
-
-        return Snapshot(availMb, pressure, sb.toString())
+        val nativeMb = Debug.getNativeHeapAllocatedSize() / (1024 * 1024)
+        val proc = readProcMemInfo()
+        cachedTechnicalDetails = buildString {
+            appendLine("=== DETTAGLI CAMPIONATI OGNI 30 SECONDI ===")
+            appendLine("Swap/zRAM: ${proc.swapUsedMb} / ${proc.swapTotalMb} MB")
+            appendLine("MemAvailable: ${proc.memAvailableMb} MB")
+            appendLine("PSS Sentinel: ${displayPss(pidInfo?.totalPss)}")
+            appendLine("PSS nativa Sentinel: ${displayPss(pidInfo?.nativePss)}")
+            appendLine("Heap nativo Sentinel: $nativeMb MB")
+        }
+        return cachedTechnicalDetails
     }
 
     private data class ProcMem(
