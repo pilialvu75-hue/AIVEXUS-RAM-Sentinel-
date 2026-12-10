@@ -20,8 +20,10 @@ internal class RamHistoryWriteCadence {
 
 internal class RamNotificationCadence {
     private var lastPublishedAt: Long? = null
+    private var lastFailureAt: Long? = null
 
     fun shouldNotify(nowMs: Long, stateChanged: Boolean, contentChanged: Boolean): Boolean {
+        if (lastFailureAt?.let { nowMs - it < 30_000L } == true) return false
         val last = lastPublishedAt ?: return true
         // A red warning must be immediate; ordinary fluctuations can wait.
         return stateChanged || (contentChanged && nowMs - last >= 12_000L)
@@ -29,5 +31,24 @@ internal class RamNotificationCadence {
 
     fun recordNotification(nowMs: Long) {
         lastPublishedAt = nowMs
+        lastFailureAt = null
+    }
+
+    /** A notification failure is not a sampling failure. Never retry it every tick. */
+    fun publishIfDue(
+        nowMs: Long,
+        stateChanged: Boolean,
+        contentChanged: Boolean,
+        publish: () -> Unit,
+    ): Boolean {
+        if (!shouldNotify(nowMs, stateChanged, contentChanged)) return false
+        try {
+            publish()
+        } catch (_: RuntimeException) {
+            lastFailureAt = nowMs
+            return false
+        }
+        recordNotification(nowMs)
+        return true
     }
 }

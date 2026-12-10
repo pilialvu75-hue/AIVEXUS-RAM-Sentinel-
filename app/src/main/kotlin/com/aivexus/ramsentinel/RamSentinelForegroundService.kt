@@ -57,12 +57,14 @@ class RamSentinelForegroundService : Service() {
             lastState = state
             if (running) {
                 val content = "${state.label} · RAM libera $avail MB · Margine AI $budget MB"
-                if (notificationCadence.shouldNotify(now,
-                        stateChanged = notifiedState != state,
-                        contentChanged = notifiedContent != content)) {
+                val published = notificationCadence.publishIfDue(
+                    now, stateChanged = notifiedState != state,
+                    contentChanged = notifiedContent != content,
+                ) {
                     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                     nm.notify(notifId, buildNotification(content, state))
-                    notificationCadence.recordNotification(now)
+                }
+                if (published) {
                     notifiedState = state
                     notifiedContent = content
                 }
