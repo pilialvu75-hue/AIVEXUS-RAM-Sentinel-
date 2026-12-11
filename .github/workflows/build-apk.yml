@@ -102,3 +102,27 @@ jobs:
           name: aivexus-ram-sentinel-pilot-apk
           path: app/build/outputs/apk/pilot/app-pilot.apk
           if-no-files-found: error
+
+      - name: Verify upgrade identity with two real temporary-signed release APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sentinel-qualification"
+          mkdir -p "$work"
+          export SENTINEL_KEYSTORE="$work/test-only.p12"
+          export SENTINEL_KEY_ALIAS=test-only
+          export SENTINEL_KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+          export SENTINEL_KEY_PASSWORD="$SENTINEL_KEYSTORE_PASSWORD"
+          trap 'rm -rf "$work"' EXIT
+          keytool -genkeypair -storetype PKCS12 -keystore "$SENTINEL_KEYSTORE" -storepass:env SENTINEL_KEYSTORE_PASSWORD -alias "$SENTINEL_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Sentinel CI fixture only'
+          fingerprint="$(keytool -exportcert -keystore "$SENTINEL_KEYSTORE" -storepass:env SENTINEL_KEYSTORE_PASSWORD -alias "$SENTINEL_KEY_ALIAS" | sha256sum | cut -d' ' -f1)"
+          for build in 1 2; do
+            SENTINEL_QUALIFICATION_BUILD="$build" gradle --no-daemon assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "$work/$build.apk"
+          done
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          python3 tools/check_ota_apk_pair.py --android-tools "$tools" --expected-cert "$fingerprint" "$work/1.apk" "$work/2.apk"
+          if python3 tools/check_ota_apk_pair.py --android-tools "$tools" --expected-cert "$fingerprint" "$work/2.apk" "$work/1.apk"; then
+            echo "Downgrade erroneously accepted" >&2
+            exit 1
+          fi

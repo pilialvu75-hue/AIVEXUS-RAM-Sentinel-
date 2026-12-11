@@ -9,6 +9,9 @@ val releaseAlias = providers.environmentVariable("SENTINEL_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("SENTINEL_KEY_PASSWORD").orNull
 val releaseSigningReady = listOf(releaseStore, releaseStorePassword, releaseAlias, releaseKeyPassword)
     .all { !it.isNullOrBlank() }
+// Used by ephemeral signing tests only; the stable workflow builds the checked-in version.
+val qualificationBuild = providers.environmentVariable("SENTINEL_QUALIFICATION_BUILD").orNull
+    ?.toIntOrNull()?.also { require(it in 1..2100000000) }
 
 android {
     namespace = "com.aivexus.ramsentinel"
@@ -19,7 +22,7 @@ android {
         minSdk = 30
         targetSdk = 34
         manifestPlaceholders["sentinelLabel"] = "AIVEXUS RAM Sentinel"
-        versionCode = 2
+        versionCode = qualificationBuild ?: 2
         versionName = "1.0.1"
     }
 
