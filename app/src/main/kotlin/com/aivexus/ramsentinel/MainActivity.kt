@@ -36,6 +36,7 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
 
     private lateinit var summaryView: TextView
+    private lateinit var monitorView: TextView
     private lateinit var historyView: TextView
     private lateinit var appContextView: TextView
     private lateinit var appContextButton: Button
@@ -129,6 +130,12 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             setPadding(32, 48, 32, 48)
         }
 
+        monitorView = TextView(this).apply {
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(16, 16, 16, 12)
+            text = "Verifica dello stato del monitor…"
+        }
         val startSvcBtn = Button(this).apply {
             text = "Avvia monitoraggio in background"
             setOnClickListener {
@@ -235,6 +242,12 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             setPadding(0, 16, 0, 0)
         }
 
+        container.addView(TextView(this).apply {
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            text = applicationInfo.loadLabel(packageManager)
+        })
+        container.addView(monitorView)
         container.addView(summaryView)
         container.addView(startSvcBtn)
         container.addView(stopSvcBtn)
@@ -402,9 +415,11 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             val appContext = if (showContextForThisSample) {
                 readRecentForegroundContext(stored.lastOrNull()?.substringBefore('\t')?.toLongOrNull())
             } else null
+            val monitorText = RamReadingSource.monitorStatus().label
             handler.post {
                 sampling = false
                 if (resumed && !isDestroyed) {
+                    if (monitorView.text.toString() != monitorText) monitorView.text = monitorText
                     if (snapshot == null) {
                         summaryView.text = "Lettura RAM non disponibile"
                         summaryView.setBackgroundColor(android.graphics.Color.TRANSPARENT)

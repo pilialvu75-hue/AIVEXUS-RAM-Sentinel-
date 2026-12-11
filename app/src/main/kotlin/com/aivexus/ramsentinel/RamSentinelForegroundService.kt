@@ -240,9 +240,13 @@ internal object RamReadingSource {
     }
 
     @Synchronized
+    fun monitorStatus(nowMs: Long = SystemClock.elapsedRealtime()): MonitorHealth =
+        MonitorHealth.from(activeMonitor != 0L, latest?.readAtMs, nowMs)
+
+    @Synchronized
     fun forDashboard(context: Context): RamReading? {
         if (activeMonitor != 0L) {
-            return latest?.takeIf { SystemClock.elapsedRealtime() - it.readAtMs <= 40_000L }
+            return latest?.takeIf { MonitorHealth.from(true, it.readAtMs, SystemClock.elapsedRealtime()) == MonitorHealth.ACTIVE }
         }
         return read(context)
     }
