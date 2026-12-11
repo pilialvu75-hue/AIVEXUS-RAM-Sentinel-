@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val eventLog = ArrayDeque<String>(80)
     private val worker = Executors.newSingleThreadExecutor()
+    private val updateWorker = Executors.newSingleThreadExecutor()
     private var sampling = false
     private var resumed = false
     private var exportPending = false
@@ -243,6 +244,13 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             textSize = 13f
             text = "Gli eventi critici e i crash di Sentinel vengono salvati automaticamente sul telefono. Nessun invio online."
         })
+        if (packageName == SentinelUpdatePolicy.PACKAGE &&
+            (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            container.addView(Button(this).apply {
+                text = "Aggiorna"
+                setOnClickListener { checkUpdate(this) }
+            })
+        }
         container.addView(historyView)
         container.addView(appContextButton)
         container.addView(appContextView)
@@ -261,6 +269,57 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                 if (!isDestroyed) {
                     exits.forEach(::recordEvent)
                     refreshLog()
+                }
+            }
+        }
+    }
+
+    private fun checkUpdate(button: Button) {
+        button.isEnabled = false
+        button.text = "Controllo beta…"
+        updateWorker.execute {
+            val check = runCatching { SentinelUpdater.latest(applicationContext) }
+            handler.post {
+                if (isDestroyed) return@post
+                button.isEnabled = true
+                button.text = "Aggiorna"
+                if (!resumed) return@post
+                val offer = check.getOrNull()
+                when {
+                    check.isFailure -> Toast.makeText(this, "Impossibile controllare gli aggiornamenti. Riprova.", Toast.LENGTH_LONG).show()
+                    offer == null -> Toast.makeText(this, "Nessuna nuova beta disponibile.", Toast.LENGTH_LONG).show()
+                    else -> androidx.appcompat.app.AlertDialog.Builder(this)
+                        .setTitle("Nuova beta disponibile")
+                        .setMessage("Scaricare l’aggiornamento? Il monitoraggio e i dati locali non vengono rimossi.")
+                        .setNegativeButton("Non ora", null)
+                        .setPositiveButton("Scarica") { _, _ -> downloadUpdate(button, offer) }.show()
+                }
+            }
+        }
+    }
+
+    private fun downloadUpdate(button: Button, offer: SentinelUpdater.Offer) {
+        button.isEnabled = false
+        button.text = "Scarico e verifico…"
+        updateWorker.execute {
+            val download = runCatching { SentinelUpdater.downloadVerified(applicationContext, offer) }
+            handler.post {
+                if (isDestroyed) return@post
+                button.isEnabled = true
+                button.text = "Aggiorna"
+                if (!resumed) return@post
+                val uri = download.getOrNull()
+                if (uri == null) {
+                    Toast.makeText(this, "Aggiornamento non installato: download, versione o firma non verificati.", Toast.LENGTH_LONG).show()
+                    return@post
+                }
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    })
+                } catch (_: RuntimeException) {
+                    Toast.makeText(this, "Android non ha aperto il programma d’installazione.", Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -318,6 +377,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
     override fun onDestroy() {
         handler.removeCallbacks(ticker)
         worker.shutdown()
+        updateWorker.shutdownNow()
         super.onDestroy()
     }
 
