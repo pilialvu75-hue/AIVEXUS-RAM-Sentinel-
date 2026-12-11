@@ -25,6 +25,7 @@ class RamSentinelForegroundService : Service() {
     @Volatile private var running = false
     private var session = 0L
     private var lastState: MemoryPressure? = null
+    private val incidentCadence = SentinelIncidentCadence()
     private val writeCadence = RamHistoryWriteCadence()
     private val notificationCadence = RamNotificationCadence()
     private var notifiedState: MemoryPressure? = null
@@ -54,6 +55,9 @@ class RamSentinelForegroundService : Service() {
                 val wrote = RamHistory.write(this@RamSentinelForegroundService, session, samples)
                 writeCadence.recordAttempt(now, wrote)
             }
+            incidentCadence.sample(state == MemoryPressure.CRITICAL, now) {
+                LocalDiagnostics.capturePressure(this@RamSentinelForegroundService, samples.toList())
+            }
             lastState = state
             if (running) {
                 val content = "${state.label} · RAM libera $avail MB · Margine AI $budget MB"
@@ -75,8 +79,16 @@ class RamSentinelForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
-        startForeground(notifId, buildNotification("Avvio monitoraggio RAM..."))
+        try {
+            createChannel()
+            startForeground(notifId, buildNotification("Avvio monitoraggio RAM..."))
+        } catch (_: SecurityException) {
+            stopSelf()
+            return
+        } catch (_: IllegalStateException) {
+            stopSelf()
+            return
+        }
         worker = HandlerThread("ram-sentinel-sampler", android.os.Process.THREAD_PRIORITY_BACKGROUND)
         worker.start()
         handler = Handler(worker.looper)
@@ -85,12 +97,13 @@ class RamSentinelForegroundService : Service() {
         running = true
         handler.post {
             RamHistory.read(this).takeLast(120).forEach(samples::addLast)
+            LocalDiagnostics.captureExit(this, samples.toList())
             handler.post(loop)
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        return START_STICKY
+        return if (running) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {

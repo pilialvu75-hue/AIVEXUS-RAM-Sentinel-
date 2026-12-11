@@ -210,7 +210,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
             }
         }
         val filteredExportBtn = Button(this).apply {
-            text = "Salva report filtrato per Diagnostics"
+            text = "Diagnostics: esporta report filtrato"
             setOnClickListener { prepareFilteredExport() }
         }
         technicalButton = Button(this).apply {
@@ -239,6 +239,10 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         container.addView(stopSvcBtn)
         container.addView(exportBtn)
         container.addView(filteredExportBtn)
+        container.addView(TextView(this).apply {
+            textSize = 13f
+            text = "Gli eventi critici e i crash di Sentinel vengono salvati automaticamente sul telefono. Nessun invio online."
+        })
         container.addView(historyView)
         container.addView(appContextButton)
         container.addView(appContextView)
@@ -252,6 +256,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         refreshLog()
         worker.execute {
             val exits = readPreviousDeaths()
+            LocalDiagnostics.captureExit(this, RamHistory.read(this))
             handler.post {
                 if (!isDestroyed) {
                     exits.forEach(::recordEvent)
@@ -287,19 +292,7 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         exportPending = true
         worker.execute {
             val result = try {
-                val manager = getSystemService(ActivityManager::class.java)
-                val exits = manager?.getHistoricalProcessExitReasons(packageName, 0, 5).orEmpty().mapNotNull { item ->
-                    val reason = when (item.reason) {
-                        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
-                        ApplicationExitInfo.REASON_CRASH -> "JAVA_CRASH"
-                        ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE_CRASH"
-                        ApplicationExitInfo.REASON_ANR -> "ANR"
-                        else -> return@mapNotNull null
-                    }
-                    DiagnosticPreview.Exit(item.timestamp, reason)
-                }
-                val version = packageManager.getPackageInfo(packageName, 0).longVersionCode
-                DiagnosticPreview.encode(version, RamHistory.read(this), exits)
+                LocalDiagnostics.lastIncident(this) ?: LocalDiagnostics.currentReport(this)
             } catch (_: Exception) {
                 null
             }
