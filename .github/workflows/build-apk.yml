@@ -193,6 +193,8 @@ jobs:
               label = node.get('text', '').strip().casefold()
               if mode == 'permission':
                   matches = owner.endswith('.permissioncontroller') and resource.endswith(':id/permission_allow_button')
+              elif mode == 'consumption':
+                  matches = owner == pkg and label == 'misura il consumo di sentinel'
               else:
                   matches = owner == pkg and label == 'avvia monitoraggio in background'
               if matches and node.get('enabled') == 'true':
@@ -230,5 +232,38 @@ jobs:
           grep -F 'isForeground=true' "$RUNNER_TEMP/services.txt"
           adb shell dumpsys meminfo "$pkg" | tee "$RUNNER_TEMP/meminfo.txt"
           grep -F 'TOTAL PSS:' "$RUNNER_TEMP/meminfo.txt"
+          # The self-cost UI intentionally rejects windows shorter than one minute.
+          sleep 65
+          xy=""
+          size="$(adb shell wm size | tail -1 | tr -d '\r' | awk '{print $NF}')"
+          width="${size%x*}"
+          height="${size#*x}"
+          for i in {1..5}; do
+            dump_ui
+            if xy="$(find_button consumption)"; then break; fi
+            adb shell input swipe "$((width/2))" "$((3*height/4))" "$((width/2))" "$((height/4))" 400
+          done
+          if [[ -z "$xy" ]]; then
+            echo "Sentinel's self-cost button not found."
+            exit 1
+          fi
+          read -r x y <<<"$xy"
+          adb shell input tap "$x" "$y"
+          for i in {1..8}; do
+            dump_ui
+            if grep -Fq 'CPU media di Sentinel:' "$RUNNER_TEMP/sentinel-ui.xml"; then break; fi
+            sleep 1
+          done
+          python3 - "$RUNNER_TEMP/sentinel-ui.xml" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          texts = [n.get('text', '') for n in ET.parse(sys.argv[1]).iter('node')]
+          value = next((t for t in texts if 'CPU media di Sentinel:' in t), '')
+          ram = re.search(r'RAM di Sentinel adesso: ([0-9]+,[0-9]+) MB \(PSS\)', value)
+          cpu = re.search(r'CPU media di Sentinel: ([0-9]+,[0-9]+)% di un core', value)
+          wall = re.search(r'Finestra: ([0-9]+) s', value)
+          assert ram and cpu and wall and int(wall[1]) >= 60, value
+          assert float(ram[1].replace(',', '.')) > 0, value
+          print(f'Emulator self-cost UI verified: PSS={ram[1]} MB, CPU={cpu[1]}% of one core, window={wall[1]} s')
+          PY
           sha256sum candidate/app-pilot.apk
           echo 'Android 15 emulator only; not a Galaxy S24 measurement.'
