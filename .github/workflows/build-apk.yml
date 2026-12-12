@@ -175,24 +175,51 @@ jobs:
           test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
           adb shell input keyevent KEYCODE_WAKEUP
           adb shell wm dismiss-keyguard
-          adb install -g candidate/app-pilot.apk
+          adb install candidate/app-pilot.apk
           pkg=com.aivexus.ramsentinel.pilot
           adb shell am start -W -n "$pkg/com.aivexus.ramsentinel.MainActivity" | tee "$RUNNER_TEMP/launch.txt"
           grep -q '^Status: ok' "$RUNNER_TEMP/launch.txt"
-          adb shell uiautomator dump /sdcard/sentinel-ui.xml
-          adb pull /sdcard/sentinel-ui.xml "$RUNNER_TEMP/sentinel-ui.xml"
-          read -r x y < <(python3 - "$RUNNER_TEMP/sentinel-ui.xml" <<'PY'
+          dump_ui() {
+            adb shell uiautomator dump /sdcard/sentinel-ui.xml
+            adb pull /sdcard/sentinel-ui.xml "$RUNNER_TEMP/sentinel-ui.xml"
+          }
+          find_button() {
+            python3 - "$RUNNER_TEMP/sentinel-ui.xml" "$pkg" "$1" <<'PY'
           import re, sys, xml.etree.ElementTree as ET
-          for node in ET.parse(sys.argv[1]).iter('node'):
-              if node.get('text') == 'Avvia monitoraggio in background':
+          path, pkg, mode = sys.argv[1:]
+          for node in ET.parse(path).iter('node'):
+              owner = node.get('package', '')
+              resource = node.get('resource-id', '')
+              label = node.get('text', '').strip().casefold()
+              if mode == 'permission':
+                  matches = owner.endswith('.permissioncontroller') and resource.endswith(':id/permission_allow_button')
+              else:
+                  matches = owner == pkg and label == 'avvia monitoraggio in background'
+              if matches and node.get('enabled') == 'true':
                   x1,y1,x2,y2 = map(int, re.findall(r'\d+', node.get('bounds', '')))
-                  assert x2 > x1 and y2 > y1
-                  print((x1+x2)//2, (y1+y2)//2)
-                  break
+                  if x2 > x1 and y2 > y1:
+                      print((x1+x2)//2, (y1+y2)//2)
+                      break
           else:
-              raise SystemExit('Start button not found')
+              raise SystemExit(1)
           PY
-          )
+          }
+          dump_ui
+          if xy="$(find_button permission)"; then
+            read -r x y <<<"$xy"
+            adb shell input tap "$x" "$y"
+          fi
+          xy=""
+          for i in {1..5}; do
+            dump_ui
+            if xy="$(find_button sentinel)"; then break; fi
+            sleep 1
+          done
+          if [[ -z "$xy" ]]; then
+            echo "Sentinel's start button not found after the notification prompt."
+            exit 1
+          fi
+          read -r x y <<<"$xy"
           adb shell input tap "$x" "$y"
           for i in {1..20}; do
             adb shell dumpsys activity services "$pkg" > "$RUNNER_TEMP/services.txt"
