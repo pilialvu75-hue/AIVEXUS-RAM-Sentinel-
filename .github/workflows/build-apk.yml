@@ -126,3 +126,72 @@ jobs:
             echo "Downgrade erroneously accepted" >&2
             exit 1
           fi
+
+  install-smoke-android15:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Retrieve the exact pilot APK from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: aivexus-ram-sentinel-pilot-apk
+          path: candidate
+      - name: Enable the Android emulator on the disposable runner
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Install, open and start the real APK on Android 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="system-images;android-35;google_apis;x86_64"
+          sdkmanager "emulator" "$image"
+          printf 'no\n' | avdmanager create avd --name sentinel-smoke --package "$image"
+          "$ANDROID_HOME/emulator/emulator" -avd sentinel-smoke -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          trap 'adb emu kill >/dev/null 2>&1 || true; tail -40 "$RUNNER_TEMP/emulator.log"' EXIT
+          timeout 180 adb wait-for-device
+          for i in {1..90}; do
+            if [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == 1 ]]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          adb shell input keyevent KEYCODE_WAKEUP
+          adb shell wm dismiss-keyguard
+          adb install -g candidate/app-pilot.apk
+          pkg=com.aivexus.ramsentinel.pilot
+          adb shell am start -W -n "$pkg/com.aivexus.ramsentinel.MainActivity" | tee "$RUNNER_TEMP/launch.txt"
+          grep -q '^Status: ok' "$RUNNER_TEMP/launch.txt"
+          adb shell uiautomator dump /sdcard/sentinel-ui.xml
+          adb pull /sdcard/sentinel-ui.xml "$RUNNER_TEMP/sentinel-ui.xml"
+          read -r x y < <(python3 - "$RUNNER_TEMP/sentinel-ui.xml" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          for node in ET.parse(sys.argv[1]).iter('node'):
+              if node.get('text') == 'Avvia monitoraggio in background':
+                  x1,y1,x2,y2 = map(int, re.findall(r'\d+', node.get('bounds', '')))
+                  assert x2 > x1 and y2 > y1
+                  print((x1+x2)//2, (y1+y2)//2)
+                  break
+          else:
+              raise SystemExit('Start button not found')
+          PY
+          )
+          adb shell input tap "$x" "$y"
+          for i in {1..20}; do
+            adb shell dumpsys activity services "$pkg" > "$RUNNER_TEMP/services.txt"
+            if grep -Fq 'isForeground=true' "$RUNNER_TEMP/services.txt"; then break; fi
+            sleep 1
+          done
+          grep -F 'RamSentinelForegroundService' "$RUNNER_TEMP/services.txt"
+          grep -F 'isForeground=true' "$RUNNER_TEMP/services.txt"
+          adb shell dumpsys meminfo "$pkg" | tee "$RUNNER_TEMP/meminfo.txt"
+          grep -F 'TOTAL PSS:' "$RUNNER_TEMP/meminfo.txt"
+          sha256sum candidate/app-pilot.apk
+          echo 'Android 15 emulator only; not a Galaxy S24 measurement.'
