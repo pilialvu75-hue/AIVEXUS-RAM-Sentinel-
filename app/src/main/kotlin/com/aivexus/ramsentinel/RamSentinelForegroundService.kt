@@ -219,11 +219,27 @@ internal data class RamReading(
 internal object RamReadingSource {
     private var activeMonitor = 0L
     private var latest: RamReading? = null
+    private data class Baseline(val elapsedMs: Long, val cpuMs: Long)
+    private var costBaseline: Baseline? = null
+
+    /** Run only on a user-initiated worker, never on a timer or in a RAM sample. */
+    fun selfCost(): SentinelSelfCost? {
+        val start = synchronized(this) { costBaseline } ?: return null
+        val now = SystemClock.elapsedRealtime()
+        val cpu = android.os.Process.getElapsedCpuTime()
+        val counters = SentinelSelfCost.measure(start.elapsedMs, start.cpuMs, now, cpu) ?: return null
+        val pss = try { android.os.Debug.getPss().takeIf { it > 0 } }
+            catch (_: RuntimeException) { null }
+        return synchronized(this) {
+            if (start !== costBaseline) null else counters.copy(pssKiB = pss)
+        }
+    }
 
     @Synchronized
     fun monitorStarted(session: Long) {
         latest = null
         activeMonitor = session
+        costBaseline = Baseline(SystemClock.elapsedRealtime(), android.os.Process.getElapsedCpuTime())
     }
 
     @Synchronized
@@ -231,6 +247,7 @@ internal object RamReadingSource {
         if (session != activeMonitor) return
         activeMonitor = 0L
         latest = null
+        costBaseline = null
     }
 
     @Synchronized

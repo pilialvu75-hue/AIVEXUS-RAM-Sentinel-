@@ -253,6 +253,10 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         container.addView(stopSvcBtn)
         container.addView(exportBtn)
         container.addView(filteredExportBtn)
+        container.addView(Button(this).apply {
+            text = "Misura il consumo di Sentinel"
+            setOnClickListener { showSelfCost(this) }
+        })
         container.addView(TextView(this).apply {
             textSize = 13f
             text = "Gli eventi critici e i crash di Sentinel vengono salvati automaticamente sul telefono. Nessun invio online."
@@ -283,6 +287,33 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
                     exits.forEach(::recordEvent)
                     refreshLog()
                 }
+            }
+        }
+    }
+
+    private fun showSelfCost(button: Button) {
+        button.isEnabled = false
+        worker.execute {
+            val result = RamReadingSource.selfCost()
+            handler.post {
+                if (isDestroyed) return@post
+                button.isEnabled = true
+                if (!resumed) return@post
+                val message = if (result == null) {
+                    "Avvia il monitoraggio e lascialo attivo per almeno un minuto, poi riprova."
+                } else {
+                    val ram = result.pssKiB?.let {
+                        String.format(Locale.ITALY, "%.1f MB (PSS)", it / 1024.0)
+                    } ?: "non disponibile"
+                    val cpu = String.format(Locale.ITALY, "%.2f%% di un core", result.oneCorePercent)
+                    "RAM di Sentinel adesso: $ram\nCPU media di Sentinel: $cpu\n" +
+                        "Finestra: ${result.wallMs / 1000} s dall’avvio del monitor. Include la schermata di Sentinel, non le altre app. Non misura la batteria."
+                }
+                androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setTitle("Consumo di RAM Sentinel")
+                    .setMessage(message)
+                    .setPositiveButton("Chiudi", null)
+                    .show()
             }
         }
     }
