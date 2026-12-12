@@ -153,7 +153,17 @@ jobs:
           set -euo pipefail
           image="system-images;android-35;google_apis;x86_64"
           sdkmanager "emulator" "$image"
-          printf 'no\n' | avdmanager create avd --name sentinel-smoke --package "$image"
+          export ANDROID_USER_HOME="$RUNNER_TEMP/sentinel-android-user"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd="$ANDROID_AVD_HOME/sentinel-smoke.avd"
+          printf 'no\n' | avdmanager create avd --force --name sentinel-smoke --package "$image" --path "$avd"
+          test -s "$avd/config.ini"
+          if [[ ! -s "$ANDROID_AVD_HOME/sentinel-smoke.ini" ]]; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$avd" > "$ANDROID_AVD_HOME/sentinel-smoke.ini"
+          fi
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx sentinel-smoke
+          adb start-server
           "$ANDROID_HOME/emulator/emulator" -avd sentinel-smoke -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/emulator.log" 2>&1 &
           trap 'adb emu kill >/dev/null 2>&1 || true; tail -40 "$RUNNER_TEMP/emulator.log"' EXIT
           timeout 180 adb wait-for-device
