@@ -22,8 +22,8 @@ android {
         minSdk = 30
         targetSdk = 34
         manifestPlaceholders["sentinelLabel"] = "AIVEXUS RAM Sentinel"
-        versionCode = qualificationBuild ?: 2
-        versionName = "1.0.1"
+        versionCode = qualificationBuild ?: 3
+        versionName = "1.0.2"
     }
 
     if (releaseSigningReady) {
