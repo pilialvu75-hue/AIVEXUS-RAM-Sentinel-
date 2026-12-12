@@ -1,0 +1,85 @@
+name: RAM Sentinel signed candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    environment: sentinel-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@v4
+      - name: Check release configuration
+        shell: bash
+        env:
+          SENTINEL_KEYSTORE_B64: ${{ secrets.SENTINEL_KEYSTORE_B64 }}
+          SENTINEL_KEYSTORE_PASSWORD: ${{ secrets.SENTINEL_KEYSTORE_PASSWORD }}
+          SENTINEL_KEY_ALIAS: ${{ secrets.SENTINEL_KEY_ALIAS }}
+          SENTINEL_KEY_PASSWORD: ${{ secrets.SENTINEL_KEY_PASSWORD }}
+          SENTINEL_CERT_SHA256: ${{ vars.SENTINEL_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SENTINEL_KEYSTORE_B64" && -n "$SENTINEL_KEYSTORE_PASSWORD" && -n "$SENTINEL_KEY_ALIAS" && -n "$SENTINEL_KEY_PASSWORD" && "$SENTINEL_CERT_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || {
+            echo "::error::Stable owner-managed signing is not configured."
+            exit 1
+          }
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: 'false'
+      - run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build and verify signed APK
+        shell: bash
+        env:
+          SENTINEL_KEYSTORE_B64: ${{ secrets.SENTINEL_KEYSTORE_B64 }}
+          SENTINEL_KEYSTORE_PASSWORD: ${{ secrets.SENTINEL_KEYSTORE_PASSWORD }}
+          SENTINEL_KEY_ALIAS: ${{ secrets.SENTINEL_KEY_ALIAS }}
+          SENTINEL_KEY_PASSWORD: ${{ secrets.SENTINEL_KEY_PASSWORD }}
+          SENTINEL_CERT_SHA256: ${{ vars.SENTINEL_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export SENTINEL_KEYSTORE="$RUNNER_TEMP/sentinel-release.keystore"
+          trap 'rm -f "$SENTINEL_KEYSTORE"' EXIT
+          printf '%s' "$SENTINEL_KEYSTORE_B64" | base64 --decode > "$SENTINEL_KEYSTORE"
+          unset SENTINEL_KEYSTORE_B64 SENTINEL_QUALIFICATION_BUILD
+          gradle --no-daemon testDebugUnitTest assembleRelease
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/RAM-Sentinel-Android-beta.apk
+          PYTHONPATH=tools python3 - <<'PY'
+          import hashlib, os
+          from pathlib import Path
+          from check_ota_apk_pair import cert_digest, inspect_apk
+          root = Path('dist')
+          apk = root / 'RAM-Sentinel-Android-beta.apk'
+          tools = Path(os.environ['ANDROID_HOME']) / 'build-tools' / '34.0.0'
+          build, signer = inspect_apk(apk, tools)
+          if signer != cert_digest(os.environ['SENTINEL_CERT_SHA256']):
+              raise SystemExit('APK not signed by the approved release certificate.')
+          with apk.open('rb') as stream:
+              digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+          (root / 'versionCode.txt').write_text(f'{build}\n')
+          (root / (apk.name + '.sha256')).write_text(f'{digest}  {apk.name}\n')
+          PY
+      - name: Upload candidate only, never publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: ram-sentinel-stable-signed-candidate
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
