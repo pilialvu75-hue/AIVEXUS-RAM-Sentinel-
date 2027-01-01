@@ -594,8 +594,8 @@ class MainActivity : AppCompatActivity(), ComponentCallbacks2 {
         val thresholdMb = reading.thresholdMb
         val usedMb = (reading.totalMb - availMb).coerceAtLeast(0L)
         val usedPct = if (reading.totalMb > 0) usedMb * 100 / reading.totalMb else 0L
-        val safeBudgetMb = (availMb - thresholdMb - 450).coerceAtLeast(0L)
-        val pressure = MemoryPressure.from(availMb, thresholdMb, reading.lowMemory)
+        val safeBudgetMb = reading.estimatedAiBudgetMb
+        val pressure = reading.pressure
         val sb = StringBuilder()
         sb.appendLine("=== RAM SISTEMA ===")
         sb.appendLine("Totale fisica : ${reading.totalMb} MB")
