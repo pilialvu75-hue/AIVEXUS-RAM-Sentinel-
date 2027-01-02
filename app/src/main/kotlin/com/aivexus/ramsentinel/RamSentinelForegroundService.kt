@@ -1,6 +1,5 @@
 package com.aivexus.ramsentinel
 
-import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -45,8 +44,8 @@ class RamSentinelForegroundService : Service() {
             } ?: return
             val avail = reading.availableMb
             val threshold = reading.thresholdMb
-            val state = MemoryPressure.from(avail, threshold, reading.lowMemory)
-            val budget = (avail - threshold - 450).coerceAtLeast(0L)
+            val state = reading.pressure
+            val budget = reading.estimatedAiBudgetMb
 
             if (samples.size >= 120) samples.removeFirst()
             samples.addLast("${System.currentTimeMillis()}\t${state.name}\t$avail\t$threshold")
@@ -158,20 +157,6 @@ class RamSentinelForegroundService : Service() {
 }
 
 
-internal enum class MemoryPressure(val label: String, val intervalMs: Long, val accent: Int) {
-    NORMAL("RAM nella norma", 15_000L, 0xFF24734A.toInt()),
-    WARNING("Attenzione · RAM ridotta", 8_000L, 0xFF965A00.toInt()),
-    CRITICAL("Critico · RAM quasi esaurita", 3_000L, 0xFFB91C1C.toInt());
-
-    companion object {
-        fun from(availableMb: Long, thresholdMb: Long, lowMemory: Boolean) = when {
-            lowMemory || (thresholdMb > 0 && availableMb <= thresholdMb + 350) -> CRITICAL
-            availableMb < 2200 -> WARNING
-            else -> NORMAL
-        }
-    }
-}
-
 /** Internal, bounded measurements only: epoch milliseconds, state, available and threshold MB. */
 internal object RamHistory {
     private var generation = 0L
@@ -206,14 +191,6 @@ internal object RamHistory {
     }
 }
 
-
-internal data class RamReading(
-    val totalMb: Long,
-    val availableMb: Long,
-    val thresholdMb: Long,
-    val lowMemory: Boolean,
-    val readAtMs: Long,
-)
 
 /** A running monitor owns periodic system reads; opening the dashboard just reuses its latest sample. */
 internal object RamReadingSource {
@@ -253,7 +230,7 @@ internal object RamReadingSource {
     @Synchronized
     fun fromMonitor(context: Context, session: Long): RamReading? {
         if (activeMonitor != session) return null
-        return read(context).also { latest = it }
+        return RamSnapshotProbe.read(context).also { latest = it }
     }
 
     @Synchronized
@@ -265,16 +242,7 @@ internal object RamReadingSource {
         if (activeMonitor != 0L) {
             return latest?.takeIf { MonitorHealth.from(true, it.readAtMs, SystemClock.elapsedRealtime()) == MonitorHealth.ACTIVE }
         }
-        return read(context)
+        return RamSnapshotProbe.read(context)
     }
 
-    private fun read(context: Context): RamReading {
-        val manager = context.getSystemService(ActivityManager::class.java)
-            ?: throw IllegalStateException("RAM service unavailable")
-        val info = ActivityManager.MemoryInfo()
-        manager.getMemoryInfo(info)
-        val mb = 1024L * 1024
-        return RamReading(info.totalMem / mb, info.availMem / mb, info.threshold / mb,
-            info.lowMemory, SystemClock.elapsedRealtime())
-    }
 }
